@@ -1,19 +1,20 @@
 // Pause detection and audio prep. Pure functions are exported for testing in Node.
 
-/** Decode a video/audio file's soundtrack to mono Float32 samples (browser only). */
-export async function decodeToMono(arrayBuffer) {
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  try {
-    const buf = await ctx.decodeAudioData(arrayBuffer);
-    const out = new Float32Array(buf.length);
-    for (let c = 0; c < buf.numberOfChannels; c++) {
-      const d = buf.getChannelData(c);
-      for (let i = 0; i < d.length; i++) out[i] += d[i] / buf.numberOfChannels;
-    }
-    return { samples: out, sampleRate: buf.sampleRate };
-  } finally {
-    ctx.close();
+/**
+ * Decode a video/audio file's soundtrack to mono Float32 samples (browser only).
+ * Decodes straight to 16 kHz: plenty for pause detection, exactly what Whisper wants, and
+ * a third of the memory and work of 48 kHz.
+ */
+export async function decodeToMono(arrayBuffer, sampleRate = 16000) {
+  const ctx = new OfflineAudioContext(1, 1, sampleRate);
+  const buf = await ctx.decodeAudioData(arrayBuffer);
+  if (buf.numberOfChannels === 1) return { samples: buf.getChannelData(0), sampleRate: buf.sampleRate };
+  const out = new Float32Array(buf.length);
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i++) out[i] += d[i] / buf.numberOfChannels;
   }
+  return { samples: out, sampleRate: buf.sampleRate };
 }
 
 /** One-pole high-pass filter (removes rumble before measuring), like ffmpeg highpass=f=80. */

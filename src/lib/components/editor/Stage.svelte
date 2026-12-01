@@ -47,7 +47,7 @@
 
 <div class="flex size-full items-center justify-center" bind:this={box} bind:clientWidth={w} bind:clientHeight={h}>
   <div
-    class="relative overflow-hidden rounded-lg bg-neutral-950 ring-1 ring-white/10"
+    class="relative overflow-hidden rounded-lg bg-black ring-1 ring-white/10"
     style:width="{OUT_W * scale}px"
     style:height="{OUT_H * scale}px"
   >
@@ -60,7 +60,7 @@
       onclick={() => { onselect?.(null); player.toggle(); }}
     >
       <!-- svelte-ignore a11y_media_has_caption -->
-      <video bind:this={video} playsinline preload="auto" class="absolute inset-0 size-full object-contain"></video>
+      <video bind:this={video} playsinline preload="auto" class="absolute inset-0 size-full object-contain" class:invisible={player.gap}></video>
 
       {#if showHook && hook}
         {@const hs = style.hook}

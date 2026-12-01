@@ -105,9 +105,15 @@ export function exportArgs(spec, pathOf, assPath, outPath, fontsDir) {
   const addInput = (mediaId) => { inputs.push('-i', pathOf(mediaId)); return inputs.length / 2 - 1; };
   const STEREO = 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo';
 
-  // Video track: each run of clips from one file is read in a single pass.
-  const runs = exportRuns(spec.clips);
-  runs.forEach((run, r) => {
+  // Video track, in order: gaps (black + silence) and runs of clips (each run read in one pass).
+  const pieces = exportRuns(spec.clips);
+  pieces.forEach((piece, r) => {
+    if (piece.gap) {
+      graph.push(`color=c=black:s=${OUT_W}x${OUT_H}:r=30:d=${f3(piece.gap)},setsar=1[v${r}]`);
+      graph.push(`anullsrc=r=48000:cl=stereo,atrim=0:${f3(piece.gap)}[a${r}]`);
+      return;
+    }
+    const run = piece;
     const i = addInput(run.mediaId);
     const between = (c) => `between(t\\,${f3(c.in)}\\,${f3(c.out)})`;
     const keep = run.clips.map(between).join('+');
@@ -125,8 +131,8 @@ export function exportArgs(spec, pathOf, assPath, outPath, fontsDir) {
       graph.push(`anullsrc=r=48000:cl=stereo,atrim=0:${f3(len)}[a${r}]`);
     }
   });
-  const pairs = runs.map((_, r) => `[v${r}][a${r}]`).join('');
-  graph.push(runs.length > 1 ? `${pairs}concat=n=${runs.length}:v=1:a=1[vc][ac]` : '[v0]null[vc];[a0]anull[ac]');
+  const pairs = pieces.map((_, r) => `[v${r}][a${r}]`).join('');
+  graph.push(pieces.length > 1 ? `${pairs}concat=n=${pieces.length}:v=1:a=1[vc][ac]` : '[v0]null[vc];[a0]anull[ac]');
 
   // Captions and hook, then the clean-up of the voice track.
   graph.push(`[vc]${fontsDir ? `ass=${assPath}:fontsdir=${fontsDir}` : `ass=${assPath}`},format=yuv420p[vout]`);
@@ -176,8 +182,10 @@ export function exportArgs(spec, pathOf, assPath, outPath, fontsDir) {
 export function proxyArgs(inPath, outPath) {
   return [
     ...BASE_ARGS,
+    // Preview only: skipping the decoder's deblocking filter and a smaller, quicker scale save ~20%.
+    '-skip_loop_filter', 'all',
     '-i', inPath,
-    '-vf', "scale='min(720,iw)':-2,format=yuv420p",
+    '-vf', "scale='min(540,iw)':-2:flags=fast_bilinear,format=yuv420p",
     '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-g', '15',
     '-c:a', 'aac', '-b:a', '128k',
     '-movflags', '+faststart',
@@ -185,9 +193,9 @@ export function proxyArgs(inPath, outPath) {
   ];
 }
 
-/** Mono 48 kHz WAV of the soundtrack (for pause detection when the browser can't decode the file). */
+/** Mono 16 kHz WAV of the soundtrack (for pause detection and speech when the browser can't decode the file). */
 export function audioArgs(inPath, outPath) {
-  return [...BASE_ARGS, '-i', inPath, '-vn', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', '-f', 'wav', outPath];
+  return [...BASE_ARGS, '-i', inPath, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', outPath];
 }
 
 /** Basic checks so a bad spec fails with a clear message instead of an ffmpeg error. */

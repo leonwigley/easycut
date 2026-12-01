@@ -5,29 +5,62 @@ import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
 import { buildAss, exportArgs, proxyArgs, audioArgs, validateSpec } from './render.js';
 
-const CORE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
+const VERSION = '0.12.10';
+const CDN = 'https://cdn.jsdelivr.net/npm';
+// Multi-threaded build: needs a cross-origin isolated page (see static/_headers) for SharedArrayBuffer.
+const MT_OFF_KEY = `easycut-ffmpeg-mt-off-${VERSION}`;
+const THREADS = Math.max(2, Math.min(4, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
+const STALL_MS = 45_000; // no output from ffmpeg for this long = stuck
 
-let instance = null;
+let instance = null; // { ff, mt }
 let loading = null;
 
-async function getFFmpeg(onStatus) {
-  if (instance) return instance;
+function mtAllowed() {
+  if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') return false;
+  try { return !localStorage.getItem(MT_OFF_KEY); } catch { return true; }
+}
+
+/** Remember that the multi-threaded build failed here, so we go straight to the single-threaded one. */
+function disableMT(reason) {
+  console.warn(`easycut: multi-threaded ffmpeg turned off (${reason}); using single-threaded`);
+  try { localStorage.setItem(MT_OFF_KEY, String(reason).slice(0, 200)); } catch {}
+}
+
+/** Which ffmpeg build is in use: 'multi-threaded' or 'single-threaded'. */
+export const ffmpegMode = () => (mtAllowed() ? 'multi-threaded' : 'single-threaded');
+
+async function loadCore(mt) {
+  const base = `${CDN}/@ffmpeg/${mt ? 'core-mt' : 'core'}@${VERSION}/dist/esm`;
+  const ff = new FFmpeg();
+  await ff.load({
+    coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
+    wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
+    ...(mt ? { workerURL: await toBlobURL(`${base}/ffmpeg-core.worker.js`, 'text/javascript') } : {}),
+  });
+  // libass needs the font files inside ffmpeg's own file system.
+  await ff.createDir('/fonts');
+  for (const f of ['DejaVuSans.ttf', 'DejaVuSans-Bold.ttf']) {
+    const bytes = new Uint8Array(await (await fetch(`/fonts/${f}`)).arrayBuffer());
+    await ff.writeFile(`/fonts/${f}`, bytes);
+  }
+  await ff.createDir('/work');
+  return ff;
+}
+
+async function getFFmpeg(onStatus, forceSingle = false) {
+  const wantMT = !forceSingle && mtAllowed();
+  if (instance && instance.mt === wantMT) return instance;
+  if (instance) unloadFFmpeg();
   loading ??= (async () => {
     onStatus?.('Loading the video engine (first time only, ~31 MB)…');
-    const ff = new FFmpeg();
-    await ff.load({
-      coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, 'application/wasm'),
-    });
-    // libass needs the font files inside ffmpeg's own file system.
-    await ff.createDir('/fonts');
-    for (const f of ['DejaVuSans.ttf', 'DejaVuSans-Bold.ttf']) {
-      const bytes = new Uint8Array(await (await fetch(`/fonts/${f}`)).arrayBuffer());
-      await ff.writeFile(`/fonts/${f}`, bytes);
+    if (wantMT) {
+      try {
+        return (instance = { ff: await loadCore(true), mt: true });
+      } catch (e) {
+        disableMT(`load failed: ${e?.message || e}`);
+      }
     }
-    await ff.createDir('/work');
-    instance = ff;
-    return ff;
+    return (instance = { ff: await loadCore(false), mt: false });
   })();
   try {
     return await loading;
@@ -36,31 +69,72 @@ async function getFFmpeg(onStatus) {
   }
 }
 
+/** Loads the engine in the background (from the browser cache after the first time) so export starts at once. */
+export function warmFFmpeg() {
+  const conn = navigator.connection;
+  if (conn?.saveData || /2g/.test(conn?.effectiveType || '')) return;
+  getFFmpeg().catch(() => {});
+}
+
 /** Frees the engine's memory (it is reloaded from the browser cache next time). */
 export function unloadFFmpeg() {
-  try { instance?.terminate(); } catch {}
+  try { instance?.ff.terminate(); } catch {}
   instance = null;
+}
+
+/** Adds thread counts for the multi-threaded build: before each input (decoding) and before the output (encoding). */
+function withThreads(args) {
+  const out = [];
+  args.forEach((a, i) => {
+    if (a === '-i' || (a === '-f' && i === args.length - 3)) out.push('-threads', String(THREADS));
+    out.push(a);
+  });
+  return out;
 }
 
 /**
  * Runs one ffmpeg job with the input blobs mounted read-only at /input/<name> (no copy into memory).
+ * Uses the multi-threaded build when possible; if that fails or stalls, the job is run again
+ * single-threaded (and multi-threading is turned off on this device if that works).
  * onTime(seconds) reports how far into the output ffmpeg has got.
  */
-async function run(inputs, args, { onStatus, onTime, extraFiles = {}, allowFail = false } = {}) {
-  const ff = await getFFmpeg(onStatus);
+async function run(inputs, args, opts = {}) {
+  const engine = await getFFmpeg(opts.onStatus);
+  if (!engine.mt) return runOn(engine, inputs, args, opts);
+  try {
+    return await runOn(engine, inputs, withThreads(args), opts);
+  } catch (e) {
+    opts.onStatus?.('Retrying with the single-threaded engine…');
+    const single = await getFFmpeg(opts.onStatus, true);
+    const result = await runOn(single, inputs, args, opts); // throws if the job itself is bad
+    disableMT(e?.message || e);
+    return result;
+  }
+}
+
+async function runOn(engine, inputs, args, { onTime, extraFiles = {}, allowFail = false } = {}) {
+  const { ff } = engine;
   const log = [];
+  let lastOutput = performance.now();
   const onLog = ({ message }) => {
+    lastOutput = performance.now();
     log.push(message);
     if (log.length > 200) log.shift();
     const m = /time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(message);
     if (m && onTime) onTime(Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]));
   };
   ff.on('log', onLog);
-  await ff.createDir('/input').catch(() => {});
-  await ff.mount('WORKERFS', { blobs: Object.entries(inputs).map(([name, data]) => ({ name, data })) }, '/input');
+  let watchdog;
   try {
+    await ff.createDir('/input').catch(() => {});
+    await ff.mount('WORKERFS', { blobs: Object.entries(inputs).map(([name, data]) => ({ name, data })) }, '/input');
     for (const [path, data] of Object.entries(extraFiles)) await ff.writeFile(path, data);
-    const code = await ff.exec(args);
+    const stalled = new Promise((_, reject) => {
+      watchdog = setInterval(() => {
+        if (performance.now() - lastOutput > STALL_MS) reject(new Error('ffmpeg stopped responding'));
+      }, 2000);
+    });
+    const code = await Promise.race([ff.exec(args), stalled]);
     if (allowFail) return { code, log };
     if (code !== 0) {
       const err = log.filter((l) => !/^\s*(frame|size)=|font provider/.test(l)).slice(-8).join('\n');
@@ -68,12 +142,14 @@ async function run(inputs, args, { onStatus, onTime, extraFiles = {}, allowFail 
     }
     return { data: await ff.readFile('/work/out'), log };
   } catch (e) {
-    // ffmpeg.wasm aborts its runtime on errors, so start fresh next time.
-    unloadFFmpeg();
+    // ffmpeg.wasm aborts its runtime on errors (and a stalled one must be stopped), so start fresh next time.
+    if (instance === engine) unloadFFmpeg();
+    else try { ff.terminate(); } catch {}
     throw e;
   } finally {
+    clearInterval(watchdog);
     ff.off('log', onLog);
-    if (instance === ff) {
+    if (instance === engine) {
       await ff.unmount('/input').catch(() => {});
       await ff.deleteFile('/work/out').catch(() => {});
       for (const path of Object.keys(extraFiles)) await ff.deleteFile(path).catch(() => {});

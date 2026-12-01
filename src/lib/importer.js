@@ -63,6 +63,11 @@ export async function mediaAudio(projectId, media, onStatus) {
   return audio;
 }
 
+/** Decodes a file's sound, or null if the browser can't (or it has none). */
+async function tryDecode(blob) {
+  try { return await decodeToMono(await blob.arrayBuffer()); } catch { return null; }
+}
+
 /**
  * Stores a file in the project and works out what it is.
  * Returns the media item to add to project.data.media.
@@ -70,40 +75,48 @@ export async function mediaAudio(projectId, media, onStatus) {
 export async function importMedia(projectId, file, onStatus) {
   const kind = isAudioFile(file) && !isVideoFile(file) ? 'audio' : 'video';
   const media = { id: uid(), name: file.name.replace(/\.[^.]+$/, '') || 'Untitled', kind, duration: 0, hasAudio: true, hasPreview: false, width: 0, height: 0 };
-  onStatus?.(`Saving ${file.name}…`);
-  const blob = new Blob([await file.arrayBuffer()], { type: file.type || (kind === 'audio' ? 'audio/mpeg' : 'video/mp4') });
-  await putFile(projectId, 'm', media.id, blob);
+  const key = `${projectId}:${media.id}`;
+  onStatus?.(`Reading ${file.name}…`);
 
-  let info = await readWithElement(blob, kind);
+  // Store the file itself (no in-memory copy), and read the picture and decode the sound at the same time.
+  const [, info0, audio0] = await Promise.all([putFile(projectId, 'm', media.id, file), readWithElement(file, kind), tryDecode(file)]);
+  let info = info0;
+  let audio = audio0;
+
   if (!info && kind === 'video') {
     // Probably HEVC (iPhone) or another format this browser can't show: make a preview copy.
-    const facts = await probe(blob, { onStatus });
+    const facts = await probe(file, { onStatus });
     if (!facts.hasVideo) throw new Error(`${file.name} has no picture this app can read.`);
     onStatus?.(`Making a preview copy of ${file.name} (this browser can’t play it)…`);
-    const preview = await makePreview(blob, {
+    const preview = await makePreview(file, {
       onStatus,
       onTime: (t) => onStatus?.(`Making a preview copy… ${facts.duration ? Math.min(99, Math.round((t / facts.duration) * 100)) : ''}%`),
     });
     await putFile(projectId, 'p', media.id, preview);
     media.hasPreview = true;
     info = (await readWithElement(preview, 'video')) || facts;
+    if (!facts.hasAudio) audio = null;
+    else if (!audio) audio = await tryDecode(preview);
     media.hasAudio = facts.hasAudio;
   }
+  if (!audio && media.hasAudio) {
+    // Some formats need ffmpeg to get the sound out.
+    try { audio = await decodeToMono(await extractAudio(file, { onStatus })); } catch { audio = null; }
+  }
   if (!info) {
-    const audio = await mediaAudio(projectId, { ...media, hasAudio: true }, onStatus);
     if (!audio) throw new Error(`Couldn't read ${file.name}.`);
     info = { duration: audio.samples.length / audio.sampleRate };
   }
   Object.assign(media, info);
   media.duration = Math.round(media.duration * 1000) / 1000;
-  const audio = await mediaAudio(projectId, media, onStatus);
   media.hasAudio = !!audio;
+  audioCache.set(key, audio);
   return media;
 }
 
-/** Timeline clips for a newly added video: the whole thing, or just the parts with speech. */
-export async function clipsForMedia(projectId, media, { autoCut, pauses }, onStatus) {
-  const whole = { id: uid(), mediaId: media.id, in: 0, out: media.duration, volume: 1 };
+/** Timeline clips for a newly added video, starting at `at`: the whole thing, or just the parts with speech. */
+export async function clipsForMedia(projectId, media, { autoCut, pauses }, at, onStatus) {
+  const whole = { id: uid(), mediaId: media.id, start: at, in: 0, out: media.duration, volume: 1 };
   if (!autoCut || !media.hasAudio) return [whole];
   const audio = await mediaAudio(projectId, media, onStatus);
   if (!audio) return [whole];

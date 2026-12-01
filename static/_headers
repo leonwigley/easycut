@@ -1,7 +1,12 @@
+# Cross-origin isolation (the last two headers) lets ffmpeg and the speech model use several CPU
+# cores (SharedArrayBuffer). Anything loaded from another site must allow it; jsDelivr and
+# Hugging Face do.
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
 
 /_app/immutable/*
   Cache-Control: public, max-age=31536000, immutable

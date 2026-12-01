@@ -9,6 +9,10 @@
   import ShieldCheck from '@lucide/svelte/icons/shield-check';
   import Loader from '@lucide/svelte/icons/loader-circle';
   import Scissors from '@lucide/svelte/icons/scissors';
+  import MonitorDown from '@lucide/svelte/icons/monitor-down';
+  import Share from '@lucide/svelte/icons/share';
+  import { install, promptInstall } from '$lib/install.svelte.js';
+  import InstallDialog from '$lib/components/InstallDialog.svelte';
   import { Button } from '$lib/components/ui/button/index.js';
   import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
   import { listProjects, createProject, deleteProject, getFile, updateProject, requestPersistence, storageEstimate } from '$lib/store.js';
@@ -55,7 +59,7 @@
       for (const file of files) {
         const media = await importMedia(p.id, file, (s) => (busy = s));
         data.media.push(media);
-        if (isVideoFile(file)) data.clips.push(...(await clipsForMedia(p.id, media, data, (s) => (busy = s))));
+        if (isVideoFile(file)) data.clips.push(...(await clipsForMedia(p.id, media, data, totalDuration(data.clips), (s) => (busy = s))));
         else data.sounds.push({ id: media.id, mediaId: media.id, start: 0, in: 0, out: media.duration, volume: 0.5 });
       }
       await updateProject(p.id, { data });
@@ -104,6 +108,9 @@
         easycut
       </div>
       <div class="flex-1"></div>
+      {#if install.prompt}
+        <Button variant="secondary" onclick={promptInstall}><MonitorDown /> <span class="hidden sm:inline">Install app</span></Button>
+      {/if}
       <Button onclick={() => fileInput.click()} disabled={!!busy}>
         {#if busy}<Loader class="animate-spin" />{:else}<Plus />{/if} New project
       </Button>
@@ -115,6 +122,12 @@
       <ShieldCheck class="mt-0.5 size-4 shrink-0 text-primary" />
       Your videos stay on this device. Cutting, captions and export all happen in your browser; nothing is uploaded.
     </p>
+
+    {#if install.ios}
+      <p class="mb-6 flex items-center gap-1.5 rounded-lg border p-3 text-sm text-muted-foreground">
+        Install it: tap <Share class="size-4 text-foreground" /> Share, then <b class="text-foreground">Add to Home Screen</b>.
+      </p>
+    {/if}
 
     {#if busy}
       <div class="mb-6 flex items-center gap-2 rounded-lg border border-primary/30 bg-primary/10 p-3 text-sm text-primary">
@@ -175,6 +188,8 @@
     Drop to start a project
   </div>
 {/if}
+
+<InstallDialog />
 
 <AlertDialog.Root open={!!toDelete} onOpenChange={(o) => { if (!o) toDelete = null; }}>
   <AlertDialog.Content>

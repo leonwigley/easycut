@@ -1,14 +1,22 @@
 <script>
   // Multi-track timeline: hook, captions, video clips and sounds.
-  // Tap a block to select it; drag a selected block's edges to trim it, or its middle to move it
-  // (sounds, captions). Drag on the ruler to scrub.
+  // Tap a block to select it; drag a selected block's edges to trim it, or its middle to move it.
+  // Moving a clip can leave a gap (black), and dropping it on another clip slots it in before or
+  // after. Edges snap to the breaks between clips, the playhead and other items (a guide line shows).
   import Film from '@lucide/svelte/icons/film';
   import Music from '@lucide/svelte/icons/music';
   import Type from '@lucide/svelte/icons/type';
   import Sparkles from '@lucide/svelte/icons/sparkles';
-  import { placeClips, totalDuration, tickStep, fmtTime, clipLen, MIN_LEN } from '$lib/timeline.js';
+  import {
+    placeClips, totalDuration, tickStep, fmtTime, clipLen, clipEnd, MIN_LEN,
+    snapPoints, snapTo, snapSpan, placeClip, neighbours,
+  } from '$lib/timeline.js';
 
-  let { d, player, mediaById, selection = $bindable(null), pps = $bindable(40), onedit } = $props();
+  let { d, player, mediaById, selection = $bindable(null), pps = $bindable(40), snapping = true, onedit } = $props();
+
+  const SNAP_PX = 10;
+  let guide = $state(null); // timeline time of the snap guide line while dragging
+  let draggingClip = $state(null); // id of the clip being moved
 
   const LEFT = 16; // px before time 0
   const ROW = { hook: 24, text: 28, video: 56, audio: 36 };
@@ -54,24 +62,36 @@
 
   function scrub(e) {
     e.preventDefault();
-    const go = (ev) => player.seek(timeAt(ev.clientX));
+    const pts = snapPoints(d, null);
+    const go = (ev) => {
+      const t = timeAt(ev.clientX);
+      const hit = snapping ? snapTo(t, pts, SNAP_PX / pps) : null;
+      guide = hit;
+      player.seek(hit ?? t);
+    };
     go(e);
-    const up = () => { window.removeEventListener('pointermove', go); window.removeEventListener('pointerup', up); };
+    const up = () => { guide = null; window.removeEventListener('pointermove', go); window.removeEventListener('pointerup', up); };
     window.addEventListener('pointermove', go);
     window.addEventListener('pointerup', up);
   }
 
-  /** Generic drag: calls onMove(secondsMoved). Commits once at the end. */
-  function drag(e, onMove) {
+  /** Generic drag: onMove(secondsMoved) may return the time it snapped to (shown as a guide). */
+  function drag(e, onMove, onEnd) {
     e.preventDefault();
     e.stopPropagation();
     const sx = e.clientX;
     let moved = false;
-    const move = (ev) => { moved = true; onMove((ev.clientX - sx) / pps); onedit?.('live'); };
+    const move = (ev) => {
+      if (!moved && Math.abs(ev.clientX - sx) < 3) return; // a tap, not a drag
+      moved = true;
+      guide = onMove((ev.clientX - sx) / pps) ?? null;
+      onedit?.('live');
+    };
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
-      if (moved) onedit?.('done');
+      guide = null;
+      if (moved) { onEnd?.(); onedit?.('done'); }
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -79,14 +99,61 @@
 
   function select(type, id) { selection = { type, id }; }
 
+  const tol = () => SNAP_PX / pps;
+  /** Snap a single edge time; returns [time, guide]. */
+  function snapEdge(t, pts) {
+    const hit = snapping ? snapTo(t, pts, tol()) : null;
+    return hit == null ? [t, null] : [hit, hit];
+  }
+  /** Snap a span being moved; returns [start, guide]. */
+  function snapMove(start, len, pts) {
+    if (!snapping) return [start, null];
+    const r = snapSpan(start, len, pts, tol());
+    return [r.start, r.guide];
+  }
+
   // ----- clips
+  function moveClip(e, c) {
+    if (!isSel('clip', c.id)) return;
+    const clip = d.clips.find((k) => k.id === c.id);
+    const o = clip.start;
+    const len = clipLen(clip);
+    const pts = snapPoints(d, player.time, clip.id);
+    drag(
+      e,
+      (dt) => {
+        draggingClip = clip.id;
+        const [s, g] = snapMove(Math.max(0, o + dt), len, pts);
+        clip.start = r3(Math.max(0, s));
+        return g;
+      },
+      () => {
+        draggingClip = null;
+        d.clips = placeClip($state.snapshot(d.clips), clip.id, clip.start);
+      }
+    );
+  }
+
   function trimClip(e, c, side) {
     const clip = d.clips.find((k) => k.id === c.id);
-    const o = { in: clip.in, out: clip.out };
+    const o = { in: clip.in, out: clip.out, start: clip.start };
     const max = mediaById[clip.mediaId]?.duration ?? o.out;
+    const { prevEnd, nextStart } = neighbours($state.snapshot(d.clips), clip.id);
+    const pts = snapPoints(d, player.time, clip.id);
     drag(e, (dt) => {
-      if (side === 'l') clip.in = r3(Math.max(0, Math.min(o.out - MIN_LEN, o.in + dt)));
-      else clip.out = r3(Math.max(o.in + MIN_LEN, Math.min(max, o.out + dt)));
+      if (side === 'l') {
+        // The left edge moves on the timeline; the picture under the right edge stays put.
+        const lo = Math.max(-o.in, prevEnd - o.start);
+        const [edge, g] = snapEdge(o.start + Math.max(lo, Math.min(o.out - o.in - MIN_LEN, dt)), pts);
+        const k = Math.max(lo, Math.min(o.out - o.in - MIN_LEN, edge - o.start));
+        clip.in = r3(o.in + k);
+        clip.start = r3(o.start + k);
+        return g;
+      }
+      const hi = Math.min(max - o.out, nextStart - (o.start + o.out - o.in));
+      const [edge, g] = snapEdge(o.start + (o.out - o.in) + Math.max(MIN_LEN - (o.out - o.in), Math.min(hi, dt)), pts);
+      clip.out = r3(Math.max(o.in + MIN_LEN, Math.min(o.out + hi, o.in + (edge - o.start))));
+      return g;
     });
   }
 
@@ -94,16 +161,27 @@
   function moveSound(e, s) {
     if (!isSel('sound', s.id)) return;
     const o = s.start;
-    drag(e, (dt) => { s.start = r3(Math.max(0, o + dt)); });
+    const pts = snapPoints(d, player.time, s.id);
+    drag(e, (dt) => {
+      const [st, g] = snapMove(Math.max(0, o + dt), clipLen(s), pts);
+      s.start = r3(Math.max(0, st));
+      return g;
+    });
   }
   function trimSound(e, s, side) {
     const o = { in: s.in, out: s.out, start: s.start };
     const max = mediaById[s.mediaId]?.duration ?? o.out;
+    const pts = snapPoints(d, player.time, s.id);
     drag(e, (dt) => {
       if (side === 'l') {
-        const d0 = Math.max(-o.in, -o.start, Math.min(o.out - o.in - MIN_LEN, dt));
+        const [edge, g] = snapEdge(o.start + dt, pts);
+        const d0 = Math.max(-o.in, -o.start, Math.min(o.out - o.in - MIN_LEN, edge - o.start));
         s.in = r3(o.in + d0); s.start = r3(o.start + d0);
-      } else s.out = r3(Math.max(o.in + MIN_LEN, Math.min(max, o.out + dt)));
+        return g;
+      }
+      const [edge, g] = snapEdge(o.start + (o.out - o.in) + dt, pts);
+      s.out = r3(Math.max(o.in + MIN_LEN, Math.min(max, o.in + (edge - o.start))));
+      return g;
     });
   }
 
@@ -111,22 +189,33 @@
   function moveCaption(e, c, i) {
     if (!isSel('caption', i)) return;
     const o = { start: c.start, end: c.end };
+    const pts = snapPoints(d, player.time, `cap${i}`);
     drag(e, (dt) => {
-      const k = Math.max(-o.start, dt);
+      const [st, g] = snapMove(Math.max(0, o.start + dt), o.end - o.start, pts);
+      const k = Math.max(-o.start, st - o.start);
       c.start = r2(o.start + k); c.end = r2(o.end + k);
+      return g;
     });
   }
-  function trimCaption(e, c, side) {
+  function trimCaption(e, c, i, side) {
     const o = { start: c.start, end: c.end };
+    const pts = snapPoints(d, player.time, `cap${i}`);
     drag(e, (dt) => {
-      if (side === 'l') c.start = r2(Math.max(0, Math.min(o.end - MIN_LEN, o.start + dt)));
-      else c.end = r2(Math.max(o.start + MIN_LEN, o.end + dt));
+      const [edge, g] = snapEdge((side === 'l' ? o.start : o.end) + dt, pts);
+      if (side === 'l') c.start = r2(Math.max(0, Math.min(o.end - MIN_LEN, edge)));
+      else c.end = r2(Math.max(o.start + MIN_LEN, edge));
+      return g;
     });
   }
 
   function trimHook(e) {
     const o = hookEnd;
-    drag(e, (dt) => { d.hook.end = r2(Math.max(0.5, Math.min(total, o + dt))); });
+    const pts = snapPoints(d, player.time);
+    drag(e, (dt) => {
+      const [edge, g] = snapEdge(o + dt, pts);
+      d.hook.end = r2(Math.max(0.5, Math.min(total, edge)));
+      return g;
+    });
   }
 
   function onWheel(e) {
@@ -218,21 +307,28 @@
               onpointerdown={(e) => moveCaption(e, c, i)}
             >
               <span class="block truncate {sel ? 'px-2' : ''}">{c.text}</span>
-              {#if sel}{@render handles((e) => trimCaption(e, c, 'l'), (e) => trimCaption(e, c, 'r'))}{/if}
+              {#if sel}{@render handles((e) => trimCaption(e, c, i, 'l'), (e) => trimCaption(e, c, i, 'r'))}{/if}
             </div>
           {/each}
         </div>
 
-        <!-- Video clips -->
+        <!-- Video clips (gaps between them play as black) -->
         <div class="relative" style:height="{ROW.video}px" data-track="video">
+          {#each placed as c, i (c.id)}
+            {@const gapStart = i ? placed[i - 1].end : 0}
+            {#if c.start - gapStart > 0.01 && draggingClip !== c.id}
+              <div class="gap pointer-events-none absolute inset-y-1 rounded-md border border-dashed border-white/15" style:left="{x(gapStart)}px" style:width="{(c.start - gapStart) * pps}px" data-track="video"></div>
+            {/if}
+          {/each}
           {#each placed as c (c.id)}
             {@const sel = isSel('clip', c.id)}
             {@const m = mediaById[c.mediaId]}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div
-              class="clip absolute inset-y-0 overflow-hidden rounded-md border border-black/50 bg-track-video {sel ? 'z-10 ring-2 ring-white' : ''}"
+              class="clip absolute inset-y-0 overflow-hidden rounded-md border border-black/50 bg-track-video {sel ? 'z-10 cursor-grab touch-none ring-2 ring-white' : ''} {draggingClip === c.id ? 'opacity-80 shadow-lg shadow-black' : ''}"
               style:left="{x(c.start)}px" style:width="{Math.max(3, clipLen(c) * pps - 1)}px"
               onclick={(e) => { e.stopPropagation(); select('clip', c.id); }}
+              onpointerdown={(e) => moveClip(e, c)}
             >
               <div class="flex h-full flex-col justify-between px-1.5 py-1 text-[11px] leading-tight text-white {sel ? 'px-3.5' : ''}">
                 <span class="truncate font-medium">{m?.name ?? 'Missing'}</span>
@@ -264,6 +360,11 @@
         </div>
       </div>
 
+      <!-- Snap guide -->
+      {#if guide != null}
+        <div class="pointer-events-none absolute top-6 bottom-0 z-30 w-px -translate-x-1/2 bg-amber-300 shadow-[0_0_6px_rgba(252,211,77,0.8)]" style:left="{x(guide)}px"></div>
+      {/if}
+
       <!-- Playhead -->
       <div class="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 -translate-x-1/2 bg-white" style:left="{x(player.time)}px">
         <div class="pointer-events-auto absolute -top-0 left-1/2 h-4 w-3 -translate-x-1/2 cursor-col-resize touch-none rounded-b-sm bg-white" onpointerdown={scrub} role="presentation"></div>
@@ -276,6 +377,9 @@
   .clip {
     background-image: linear-gradient(180deg, transparent 0 55%, rgb(0 0 0 / 0.25) 100%),
       repeating-linear-gradient(90deg, rgb(255 255 255 / 0.06) 0 2px, transparent 2px 28px);
+  }
+  .gap {
+    background-image: repeating-linear-gradient(135deg, rgb(255 255 255 / 0.05) 0 6px, transparent 6px 12px);
   }
   .sound {
     background-image: repeating-linear-gradient(90deg, rgb(0 0 0 / 0.18) 0 2px, transparent 2px 5px);

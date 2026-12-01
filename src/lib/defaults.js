@@ -22,6 +22,7 @@ export const defaultData = () => ({
   style: defaultStyle(),
   pauses: defaultPauses(),
   autoCut: true,       // cut pauses when a video is added
+  burnCaptions: true,  // draw captions into the exported video (off: upload a .srt instead)
   audio: { denoise: true, loudnorm: true },
   whisperModel: WHISPER_MODELS[0].id,
 });
@@ -37,7 +38,8 @@ export const WORD_FIXES = [
 // Speech-to-text models (run in the browser; downloaded once, then cached).
 // The _timestamped versions give a time for every word, so captions line up.
 export const WHISPER_MODELS = [
-  { id: 'onnx-community/whisper-base_timestamped', label: 'Standard (~80 MB download)' },
-  { id: 'onnx-community/whisper-tiny_timestamped', label: 'Fast, less accurate (~40 MB)' },
-  { id: 'onnx-community/whisper-small_timestamped', label: 'Most accurate, slow (~250 MB)' },
+  // Download sizes: CPU / graphics card (half precision). Full precision on older GPUs is about twice the GPU figure.
+  { id: 'onnx-community/whisper-base_timestamped', label: 'Standard (77–110 MB download)' },
+  { id: 'onnx-community/whisper-tiny_timestamped', label: 'Fast, less accurate (41–63 MB)' },
+  { id: 'onnx-community/whisper-small_timestamped', label: 'Most accurate, slow (250–320 MB)' },
 ];

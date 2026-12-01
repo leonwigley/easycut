@@ -3,6 +3,7 @@
 //   files:    Blobs keyed `${projectId}:m:${mediaId}` (original), `${projectId}:p:${mediaId}`
 //             (preview copy, if the browser can't play the original) and `${projectId}:output`.
 import { defaultData, defaultStyle, defaultPauses } from './defaults.js';
+import { normalizeClips } from './timeline.js';
 
 const DB_NAME = 'easycut-v2';
 let dbPromise;
@@ -81,6 +82,7 @@ export async function getProject(id) {
     audio: { ...base.audio, ...saved.audio },
     style: { caption: { ...style.caption, ...saved.style?.caption }, hook: { ...style.hook, ...saved.style?.hook } },
   };
+  p.data.clips = normalizeClips(p.data.clips);
   return p;
 }
 

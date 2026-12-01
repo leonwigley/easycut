@@ -2,9 +2,25 @@
 
 let worker = null;
 
+// Set when half precision garbled the output on this device's graphics card (see whisper.worker.js).
+const F16_OFF_KEY = 'easycut-whisper-f16-off';
+const allowF16 = () => { try { return !localStorage.getItem(F16_OFF_KEY); } catch { return true; } };
+
 function getWorker() {
   worker ??= new Worker(new URL('./whisper.worker.js', import.meta.url), { type: 'module' });
   return worker;
+}
+
+let preloading = '';
+
+/** Starts downloading/loading a model in the background (e.g. when the captions panel opens). */
+export function preloadModel(model) {
+  const conn = navigator.connection;
+  if (preloading === model || conn?.saveData || /2g/.test(conn?.effectiveType || '')) return;
+  preloading = model;
+  const w = getWorker();
+  w.onmessage ??= () => {};
+  w.postMessage({ model, preload: true, allowF16: allowF16() });
 }
 
 /**
@@ -20,11 +36,15 @@ export function transcribe(audio, model, onStatus) {
         onStatus?.(`Downloading the speech model (first time only): ${mb(data.loaded)} / ${mb(data.total)} MB`);
       } else if (data.type === 'ready') onStatus?.(`Speech model ready (using the ${data.device})…`);
       else if (data.type === 'status') onStatus?.(data.text);
+      else if (data.type === 'f16-broken') {
+        console.warn(`easycut: half-precision speech model turned off on this device (${data.reason})`);
+        try { localStorage.setItem(F16_OFF_KEY, data.reason.slice(0, 200)); } catch {}
+      }
       else if (data.type === 'done') resolve(toSegments(data.result, audio.length / 16000));
       else if (data.type === 'error') reject(new Error(data.message));
     };
     w.onerror = (e) => { reject(new Error(e.message || 'Speech worker crashed')); worker?.terminate(); worker = null; };
-    w.postMessage({ audio, model }, [audio.buffer]);
+    w.postMessage({ audio, model, allowF16: allowF16() }, [audio.buffer]);
   });
 }
 

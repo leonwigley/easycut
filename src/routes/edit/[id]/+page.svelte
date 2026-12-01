@@ -24,6 +24,8 @@
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Loader from '@lucide/svelte/icons/loader-circle';
   import ShieldCheck from '@lucide/svelte/icons/shield-check';
+  import Magnet from '@lucide/svelte/icons/magnet';
+  import FoldHorizontal from '@lucide/svelte/icons/fold-horizontal';
 
   import { Button } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
@@ -47,11 +49,14 @@
   import { makeMeasurer, hookLayout } from '$lib/layout.js';
   import { defaultStyle, WHISPER_MODELS } from '$lib/defaults.js';
   import { getProject, getFile, putFile, updateProject, removeUnusedFiles, requestPersistence } from '$lib/store.js';
-  import { exportVideo as renderVideo } from '$lib/ffmpeg.js';
-  import { transcribe as runWhisper } from '$lib/whisper.js';
+  import { exportVideo as renderVideo, warmFFmpeg, ffmpegMode } from '$lib/ffmpeg.js';
+  import { transcribe as runWhisper, preloadModel } from '$lib/whisper.js';
+  import { toSrt, toVtt, downloadText } from '$lib/subtitles.js';
+  import FileText from '@lucide/svelte/icons/file-text';
   import { importMedia, clipsForMedia, playableBlob, mediaAudio, speechIn, isAudioFile, isVideoFile } from '$lib/importer.js';
   import {
-    uid, clipAt, clipLen, totalDuration, splitAt, cutPauses, moveClip, clipsSignature, fmtTime, MIN_LEN,
+    uid, clipAt, clipLen, clipEnd, totalDuration, splitAt, cutPauses, moveClip, clipsSignature, fmtTime, MIN_LEN,
+    normalizeClips, placeClip, rippleReplace, closeGaps, hasGaps,
   } from '$lib/timeline.js';
 
   let { data: pageData } = $props();
@@ -68,10 +73,12 @@
   let tab = $state('edit');
   let sheetOpen = $state(false);
   let pps = $state(40);
+  let snapping = $state(true);
   let timeline = $state();
   let measure = $state(null);
   let mediaUrls = $state({});
   let exportOpen = $state(false);
+  let exportStage = $state('options'); // 'options' | 'running' | 'done'
   let exportUrl = $state(null);
   let exportInfo = $state('');
   let fileInput = $state();
@@ -86,7 +93,8 @@
   const showHook = $derived(!!hook && total > 0 && (!(d.hook.end > 0) || player.time < d.hook.end));
   const captionsStale = $derived(d.captions.length > 0 && d.captionsFor != null && d.captionsFor !== clipsSignature(d.clips));
   const selClip = $derived(selection?.type === 'clip' ? d.clips.find((c) => c.id === selection.id) : null);
-  const selClipIndex = $derived(selClip ? d.clips.indexOf(selClip) : -1);
+  const selClipIndex = $derived(selClip ? normalizeClips(d.clips).findIndex((c) => c.id === selClip.id) : -1);
+  const gaps = $derived(hasGaps(d.clips));
   const selSound = $derived(selection?.type === 'sound' ? d.sounds.find((s) => s.id === selection.id) : null);
   const selCaption = $derived(selection?.type === 'caption' ? d.captions[selection.id] : null);
 
@@ -124,6 +132,13 @@
     removeUnusedFiles(project.id, d.media.map((m) => m.id)).catch(() => {});
     const out = project.output && (await getFile(project.id, 'output'));
     if (out) setExport(out);
+    // Get the video engine ready while the user edits, so export starts straight away.
+    (window.requestIdleCallback ?? setTimeout)(() => warmFFmpeg(), { timeout: 4000 });
+  });
+
+  // Opening the captions panel starts loading the speech model (downloaded once, then cached).
+  $effect(() => {
+    if (tab === 'text' && d.clips.length && (sheetOpen || matchMedia('(min-width: 1024px)').matches)) preloadModel(d.whisperModel);
   });
 
   onDestroy(() => {
@@ -238,7 +253,7 @@
           selection = { type: 'sound', id };
           toast.success(`Added sound “${media.name}”`);
         } else {
-          const clips = await clipsForMedia(project.id, media, d, (s) => (busy = s));
+          const clips = await clipsForMedia(project.id, media, d, totalDuration(d.clips), (s) => (busy = s));
           d.clips.push(...clips);
           const cut = media.duration - totalDuration(clips);
           toast.success(`Added “${media.name}”`, { description: cut > 0.05 ? `Cut ${cut.toFixed(1)}s of pauses.` : undefined });
@@ -289,14 +304,14 @@
 
   function duplicateClip() {
     if (!selClip) return;
-    const copy = { ...$state.snapshot(selClip), id: uid() };
-    d.clips.splice(selClipIndex + 1, 0, copy);
+    const copy = { ...$state.snapshot(selClip), id: uid(), start: clipEnd(selClip) };
+    d.clips = placeClip([...$state.snapshot(d.clips), copy], copy.id, copy.start);
     selection = { type: 'clip', id: copy.id };
   }
 
   function move(dir) {
     if (selClipIndex < 0) return;
-    d.clips = moveClip(d.clips, selClipIndex, dir);
+    d.clips = moveClip($state.snapshot(d.clips), selClipIndex, dir);
   }
 
   async function cutPausesIn(clips) {
@@ -307,10 +322,11 @@
         const m = mediaById[clip.mediaId];
         const speech = m && (await speechIn(project.id, m, $state.snapshot(d.pauses), (s) => (busy = s)));
         if (!speech) continue;
-        const parts = cutPauses($state.snapshot(clip), speech);
-        removed += clipLen(clip) - totalDuration(parts);
-        const i = d.clips.findIndex((c) => c.id === clip.id);
-        d.clips.splice(i, 1, ...parts);
+        const current = d.clips.find((c) => c.id === clip.id);
+        if (!current) continue;
+        const parts = cutPauses($state.snapshot(current), speech);
+        removed += clipLen(current) - parts.reduce((n, p) => n + clipLen(p), 0);
+        d.clips = rippleReplace($state.snapshot(d.clips), current.id, parts);
       }
       toast.success(removed > 0.05 ? `Cut ${removed.toFixed(1)}s of pauses` : 'No pauses found');
     } catch (e) {
@@ -326,10 +342,14 @@
     if (busy || !d.clips.length) return;
     try {
       busy = 'Reading audio…';
+      // The timeline's sound at 16 kHz: each clip's audio, with silence for gaps.
       const parts = [];
-      for (const c of d.clips) {
+      let at = 0;
+      for (const c of normalizeClips($state.snapshot(d.clips))) {
+        if (c.start > at) parts.push(new Float32Array(Math.round((c.start - at) * 16000)));
         const a = await mediaAudio(project.id, mediaById[c.mediaId], (s) => (busy = s));
         parts.push(a ? cutAndResample(a.samples, a.sampleRate, [[c.in, c.out]], 16000) : new Float32Array(Math.round(clipLen(c) * 16000)));
+        at = clipEnd(c);
       }
       const pcm = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
       let o = 0;
@@ -376,13 +396,27 @@
   function setExport(blob, took) {
     if (exportUrl) URL.revokeObjectURL(exportUrl);
     exportUrl = URL.createObjectURL(blob);
-    exportInfo = `${(blob.size / 1e6).toFixed(1)} MB${took ? ` · made in ${Math.round(took)}s` : ''}`;
+    exportInfo = `${(blob.size / 1e6).toFixed(1)} MB${took ? ` · made in ${Math.round(took)}s (${ffmpegMode()})` : ''}`;
+  }
+
+  function openExport() {
+    if (busy || !d.clips.length) return;
+    player.pause();
+    exportStage = 'options';
+    exportOpen = true;
+  }
+
+  function downloadCaptions(kind) {
+    const base = name || 'easycut';
+    if (kind === 'srt') downloadText(toSrt($state.snapshot(d.captions)), `${base}.srt`, 'application/x-subrip');
+    else downloadText(toVtt($state.snapshot(d.captions)), `${base}.vtt`, 'text/vtt');
   }
 
   async function exportVideo() {
     if (busy || !d.clips.length) return;
     player.pause();
     exportOpen = true;
+    exportStage = 'running';
     busy = 'Exporting…';
     progress = 0;
     const t0 = performance.now();
@@ -398,7 +432,7 @@
         duration: total,
         clips: d.clips.map((c) => ({ ...c, hasAudio: mediaById[c.mediaId]?.hasAudio !== false })),
         sounds: d.sounds,
-        captions: d.captions,
+        captions: d.burnCaptions === false ? [] : d.captions,
         style: d.style,
         hook: hook ? { lines: hook.lines, boxW: hook.boxW, boxH: hook.boxH, end: d.hook.end } : null,
         audio: d.audio,
@@ -410,8 +444,9 @@
       await putFile(project.id, 'output', null, out);
       await updateProject(project.id, { output: { bytes: out.size, at: Date.now() } });
       setExport(out, (performance.now() - t0) / 1000);
+      exportStage = 'done';
     } catch (e) {
-      exportOpen = false;
+      exportStage = 'options';
       toast.error('Export failed', { description: e.message });
     } finally {
       busy = '';
@@ -475,8 +510,9 @@
     {#snippet clipBody()}
       <p class="truncate text-sm font-medium">{m?.name}</p>
       <p class="text-xs text-muted-foreground tabular-nums">
-        {fmtTime(selClip.in)} – {fmtTime(selClip.out)} of the file · {fmtTime(clipLen(selClip))} long
+        At {fmtTime(selClip.start)} · {fmtTime(selClip.in)} – {fmtTime(selClip.out)} of the file · {fmtTime(clipLen(selClip))} long
       </p>
+      <p class="text-xs text-muted-foreground">Drag it on the timeline to move it. Leave a gap for a black pause, or drop it on another clip to swap places.</p>
       <div class="grid grid-cols-2 gap-2">
         <Button variant="secondary" size="sm" onclick={split}><Scissors /> Split</Button>
         <Button variant="secondary" size="sm" onclick={duplicateClip}><Copy /> Duplicate</Button>
@@ -667,7 +703,7 @@
       <span class="hidden max-w-80 items-center gap-1.5 truncate text-xs text-primary md:flex"><Loader class="size-3.5 animate-spin" />{busy}</span>
     {/if}
     <span class="hidden items-center gap-1 text-xs text-muted-foreground lg:flex" title="Nothing leaves this device"><ShieldCheck class="size-3.5" /> On-device</span>
-    <Button onclick={exportVideo} disabled={!!busy || !d.clips.length}><Download /> Export</Button>
+    <Button onclick={openExport} disabled={!!busy || !d.clips.length}><Download /> Export</Button>
   </header>
 
   {#if busy && !exportOpen}
@@ -714,6 +750,13 @@
     <Separator orientation="vertical" class="mx-1 h-5" />
     <Button variant="ghost" size="icon-sm" onclick={split} disabled={!d.clips.length} aria-label="Split at playhead" title="Split (S)"><Scissors /></Button>
     <Button variant="ghost" size="icon-sm" onclick={deleteSelected} disabled={!selection} aria-label="Delete selected" title="Delete"><Trash2 /></Button>
+    <Button
+      variant="ghost" size="icon-sm" aria-label="Snapping" aria-pressed={snapping} title={snapping ? 'Snapping on' : 'Snapping off'}
+      class={snapping ? 'text-primary' : 'text-muted-foreground'} onclick={() => (snapping = !snapping)}
+    ><Magnet /></Button>
+    {#if gaps}
+      <Button variant="ghost" size="sm" onclick={() => (d.clips = closeGaps($state.snapshot(d.clips)))} title="Close gaps between clips"><FoldHorizontal /> <span class="hidden sm:inline">Close gaps</span></Button>
+    {/if}
 
     <div class="flex flex-1 items-center justify-center gap-2">
       <span class="hidden w-14 text-right text-xs text-muted-foreground tabular-nums sm:block">{fmtTime(player.time)}</span>
@@ -745,7 +788,7 @@
   <!-- Timeline -->
   <div class="shrink-0 border-t bg-black">
     {#if d.clips.length || d.sounds.length}
-      <Timeline bind:this={timeline} {d} {player} {mediaById} bind:selection bind:pps onedit={() => {}} />
+      <Timeline bind:this={timeline} {d} {player} {mediaById} bind:selection bind:pps {snapping} onedit={() => {}} />
     {:else}
       <button
         type="button"
@@ -788,22 +831,50 @@
 <Dialog.Root bind:open={exportOpen}>
   <Dialog.Content class="max-h-[92dvh] overflow-y-auto sm:max-w-md">
     <Dialog.Header>
-      <Dialog.Title>{busy ? 'Exporting' : 'Your video'}</Dialog.Title>
+      <Dialog.Title>{exportStage === 'running' ? 'Exporting' : exportStage === 'done' ? 'Your video' : 'Export'}</Dialog.Title>
       <Dialog.Description>
-        {busy ? 'Made on this device; nothing is uploaded. Keep this tab open.' : exportInfo}
+        {#if exportStage === 'running'}Made on this device; nothing is uploaded. Keep this tab open.
+        {:else if exportStage === 'done'}{exportInfo}
+        {:else}1080×1920 MP4, {fmtTime(total)} long. Made on this device.{/if}
       </Dialog.Description>
     </Dialog.Header>
-    {#if busy}
+
+    {#if exportStage === 'running'}
       <div class="space-y-2 py-4">
         <Progress value={(progress ?? 0) * 100} />
         <p class="text-xs text-muted-foreground">{busy} {progress != null ? pct(progress) : ''}</p>
       </div>
-    {:else if exportUrl}
+    {:else if exportStage === 'done' && exportUrl}
       <!-- svelte-ignore a11y_media_has_caption -->
-      <video src={exportUrl} controls playsinline class="mx-auto max-h-[55dvh] rounded-lg bg-black"></video>
-      <Dialog.Footer>
-        <Button class="w-full" onclick={downloadExport}><Download /> Download MP4</Button>
-      </Dialog.Footer>
+      <video src={exportUrl} controls playsinline class="mx-auto max-h-[50dvh] rounded-lg bg-black"></video>
+      <Button class="w-full" onclick={downloadExport}><Download /> Download MP4</Button>
+    {:else}
+      <label class="flex items-start justify-between gap-4 rounded-lg border p-3">
+        <span class="space-y-0.5">
+          <span class="block text-sm font-medium">Burn captions into the video</span>
+          <span class="block text-xs text-muted-foreground">Turn off if you'll upload a caption file instead (YouTube, LinkedIn, Facebook), so they don't show twice.</span>
+        </span>
+        <Switch checked={d.burnCaptions !== false} onCheckedChange={(v) => (d.burnCaptions = v)} />
+      </label>
+      <Button class="w-full" onclick={exportVideo} disabled={!!busy}><Download /> Export MP4</Button>
+      {#if exportUrl}
+        <Button variant="ghost" size="sm" class="w-full" onclick={() => (exportStage = 'done')}>See the last export ({exportInfo})</Button>
+      {/if}
+    {/if}
+
+    {#if exportStage !== 'running'}
+      <div class="space-y-2 border-t pt-4">
+        <p class="text-xs font-semibold tracking-wide text-muted-foreground uppercase">Caption files</p>
+        {#if d.captions.length}
+          <div class="grid grid-cols-2 gap-2">
+            <Button variant="secondary" size="sm" onclick={() => downloadCaptions('srt')}><FileText /> .srt</Button>
+            <Button variant="secondary" size="sm" onclick={() => downloadCaptions('vtt')}><FileText /> .vtt</Button>
+          </div>
+          <p class="text-xs text-muted-foreground">Upload alongside the video on platforms that support captions. Times match the exported video.</p>
+        {:else}
+          <p class="text-xs text-muted-foreground">Make captions first (Captions panel) to download them as .srt or .vtt.</p>
+        {/if}
+      </div>
     {/if}
   </Dialog.Content>
 </Dialog.Root>
