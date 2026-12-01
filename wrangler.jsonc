@@ -1,0 +1,7 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Static files only: no server code, no storage, no AI bindings. Works on the free plan.
+  "name": "easycut",
+  "compatibility_date": "2025-11-01",
+  "assets": { "directory": "build", "not_found_handling": "single-page-application" }
+}

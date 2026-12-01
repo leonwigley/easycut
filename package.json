@@ -1,0 +1,27 @@
+{
+  "name": "easycut",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite build && vite preview",
+    "deploy": "vite build && wrangler deploy",
+    "test": "node tests/logic.test.mjs"
+  },
+  "dependencies": {
+    "@ffmpeg/ffmpeg": "0.12.15",
+    "@ffmpeg/util": "0.12.2",
+    "@huggingface/transformers": "^4.3.2"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-static": "^3.0.0",
+    "@sveltejs/kit": "^2.20.0",
+    "@sveltejs/vite-plugin-svelte": "^6.0.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "svelte": "^5.30.0",
+    "tailwindcss": "^4.3.5",
+    "vite": "^7.0.0",
+    "wrangler": "^4.40.0"
+  }
+}
