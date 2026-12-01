@@ -4,6 +4,16 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* The shadcn-svelte "nova" components use these short state variants; bits-ui exposes the
+   state as data-state / data-orientation, so map them here. */
+@custom-variant data-open (&:where([data-state='open'], [data-open]:not([data-open='false'])));
+@custom-variant data-closed (&:where([data-state='closed'], [data-closed]:not([data-closed='false'])));
+@custom-variant data-checked (&:where([data-state='checked'], [data-checked]:not([data-checked='false'])));
+@custom-variant data-unchecked (&:where([data-state='unchecked'], [data-unchecked]:not([data-unchecked='false'])));
+@custom-variant data-active (&:where([data-state='active'], [data-active]:not([data-active='false'])));
+@custom-variant data-horizontal (&:where([data-orientation='horizontal']));
+@custom-variant data-vertical (&:where([data-orientation='vertical']));
+
 /* easycut: black, with a purple accent. Always dark. */
 :root {
   --radius: 0.625rem;
@@ -87,3 +97,19 @@
 /* The font the preview and the export share (also bundled into ffmpeg). */
 @font-face { font-family: 'DejaVu Sans'; src: url('/fonts/DejaVuSans.ttf') format('truetype'); font-weight: 400; }
 @font-face { font-family: 'DejaVu Sans'; src: url('/fonts/DejaVuSans-Bold.ttf') format('truetype'); font-weight: 700; }
+
+/* Popups (dialogs, sheets, menus, selects, tooltips, toasts) open instantly and close quickly.
+   --close-duration must stay at or under 0.2s. */
+:root { --close-duration: 0.15s; }
+[data-state='open'],
+[data-open]:not([data-open='false']) {
+  animation: none !important;
+  transition-duration: 0s !important;
+}
+[data-state='closed'],
+[data-closed]:not([data-closed='false']) {
+  animation-duration: var(--close-duration) !important;
+  transition-duration: var(--close-duration) !important;
+}
+[data-sonner-toast] { transition-duration: 0s !important; }
+[data-sonner-toast][data-removed='true'] { transition-duration: var(--close-duration) !important; }

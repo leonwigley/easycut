@@ -46,7 +46,7 @@
   import { chunkCaptions } from '$lib/captions.js';
   import { makeMeasurer, hookLayout } from '$lib/layout.js';
   import { defaultStyle, WHISPER_MODELS } from '$lib/defaults.js';
-  import { getFile, putFile, updateProject, removeUnusedFiles, requestPersistence } from '$lib/store.js';
+  import { getProject, getFile, putFile, updateProject, removeUnusedFiles, requestPersistence } from '$lib/store.js';
   import { exportVideo as renderVideo } from '$lib/ffmpeg.js';
   import { transcribe as runWhisper } from '$lib/whisper.js';
   import { importMedia, clipsForMedia, playableBlob, mediaAudio, speechIn, isAudioFile, isVideoFile } from '$lib/importer.js';
@@ -107,6 +107,18 @@
       await Promise.all([document.fonts.load(`700 64px "DejaVu Sans"`), document.fonts.load(`400 40px "DejaVu Sans"`)]);
     } catch {}
     measure = makeMeasurer();
+    // Re-read the saved project: the copy from the page load can be stale (another tab, or a
+    // dev hot-reload remounting this page), and autosave must never write an older version back.
+    const fresh = await getProject(project.id);
+    if (fresh && fresh.updatedAt > project.updatedAt) {
+      clearTimeout(saveTimer);
+      restoring = true;
+      for (const k of Object.keys(fresh.data)) d[k] = fresh.data[k];
+      name = fresh.name;
+      history = [JSON.stringify(fresh.data)];
+      hpos = 0;
+      hlen = 1;
+    }
     for (const m of d.media) await loadUrl(m);
     player.refresh();
     removeUnusedFiles(project.id, d.media.map((m) => m.id)).catch(() => {});
@@ -187,7 +199,7 @@
   // ---------- keyboard
 
   function onKey(e) {
-    if (e.target.closest('input, textarea, select, [contenteditable], [role="slider"]')) return;
+    if (e.target?.closest?.('input, textarea, select, [contenteditable], [role="slider"], [role="dialog"]')) return;
     const mod = e.ctrlKey || e.metaKey;
     if (e.code === 'Space') { e.preventDefault(); player.toggle(); }
     else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
