@@ -3,7 +3,7 @@
 // browser; the user's video never leaves the device.
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
-import { buildAss, ffmpegArgs, proxyArgs, audioArgs, validateSpec } from './render.js';
+import { buildAss, exportArgs, proxyArgs, audioArgs, validateSpec } from './render.js';
 
 const CORE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
 
@@ -43,29 +43,30 @@ export function unloadFFmpeg() {
 }
 
 /**
- * Runs one ffmpeg job with the input blob mounted read-only (no copy into memory).
+ * Runs one ffmpeg job with the input blobs mounted read-only at /input/<name> (no copy into memory).
  * onTime(seconds) reports how far into the output ffmpeg has got.
  */
-async function run(input, makeArgs, { onStatus, onTime, extraFiles = {} } = {}) {
+async function run(inputs, args, { onStatus, onTime, extraFiles = {}, allowFail = false } = {}) {
   const ff = await getFFmpeg(onStatus);
   const log = [];
   const onLog = ({ message }) => {
     log.push(message);
-    if (log.length > 60) log.shift();
+    if (log.length > 200) log.shift();
     const m = /time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(message);
     if (m && onTime) onTime(Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]));
   };
   ff.on('log', onLog);
   await ff.createDir('/input').catch(() => {});
-  await ff.mount('WORKERFS', { blobs: [{ name: 'source', data: input }] }, '/input');
+  await ff.mount('WORKERFS', { blobs: Object.entries(inputs).map(([name, data]) => ({ name, data })) }, '/input');
   try {
     for (const [path, data] of Object.entries(extraFiles)) await ff.writeFile(path, data);
-    const code = await ff.exec(makeArgs('/input/source', '/work/out'));
+    const code = await ff.exec(args);
+    if (allowFail) return { code, log };
     if (code !== 0) {
       const err = log.filter((l) => !/^\s*(frame|size)=|font provider/.test(l)).slice(-8).join('\n');
       throw new Error(`ffmpeg failed (${code}): ${err}`);
     }
-    return await ff.readFile('/work/out');
+    return { data: await ff.readFile('/work/out'), log };
   } catch (e) {
     // ffmpeg.wasm aborts its runtime on errors, so start fresh next time.
     unloadFFmpeg();
@@ -80,25 +81,42 @@ async function run(input, makeArgs, { onStatus, onTime, extraFiles = {} } = {}) 
   }
 }
 
-/** Finished 1080x1920 MP4 with captions, hook, cuts and audio clean-up. */
-export async function exportVideo(source, spec, opts) {
+/**
+ * Finished 1080x1920 MP4 from the timeline.
+ * files: { [mediaId]: Blob } for every clip and sound in the spec.
+ */
+export async function exportVideo(files, spec, opts) {
   validateSpec(spec);
   const ass = new TextEncoder().encode(buildAss(spec));
-  const bytes = await run(source, (inp, out) => ffmpegArgs(spec, inp, '/work/subs.ass', out, '/fonts'), {
-    ...opts,
-    extraFiles: { '/work/subs.ass': ass },
-  });
-  return new Blob([bytes], { type: 'video/mp4' });
+  const args = exportArgs(spec, (id) => `/input/${id}`, '/work/subs.ass', '/work/out', '/fonts');
+  const { data } = await run(files, args, { ...opts, extraFiles: { '/work/subs.ass': ass } });
+  return new Blob([data], { type: 'video/mp4' });
 }
 
 /** Small H.264 copy for previewing, for videos this browser can't play (e.g. HEVC). */
 export async function makePreview(source, opts) {
-  const bytes = await run(source, proxyArgs, opts);
-  return new Blob([bytes], { type: 'video/mp4' });
+  const { data } = await run({ source }, proxyArgs('/input/source', '/work/out'), opts);
+  return new Blob([data], { type: 'video/mp4' });
 }
 
 /** The soundtrack as 16-bit mono WAV, for when the browser can't decode the file's audio itself. */
 export async function extractAudio(source, opts) {
-  const bytes = await run(source, audioArgs, opts);
-  return bytes.buffer;
+  const { data } = await run({ source }, audioArgs('/input/source', '/work/out'), opts);
+  return data.buffer;
+}
+
+/** Duration, picture size and whether there's sound, read from ffmpeg's description of the file. */
+export async function probe(source, opts) {
+  // Decoding a moment to a null output makes ffmpeg print the description and exit cleanly.
+  const { log } = await run({ source }, ['-hide_banner', '-i', '/input/source', '-t', '0.05', '-f', 'null', '-'], { ...opts, allowFail: true });
+  const text = log.join('\n');
+  const d = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(text);
+  const v = /Stream #.*Video:.*?(\d{2,5})x(\d{2,5})/.exec(text);
+  return {
+    duration: d ? Number(d[1]) * 3600 + Number(d[2]) * 60 + Number(d[3]) : 0,
+    width: v ? Number(v[1]) : 0,
+    height: v ? Number(v[2]) : 0,
+    hasVideo: !!v,
+    hasAudio: /Stream #.*Audio:/.test(text),
+  };
 }

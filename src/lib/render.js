@@ -45,15 +45,14 @@ export function roundedRectPath(w, h, r) {
   ].join(' ');
 }
 
-/** Total output duration after cuts. */
-export function cutDuration(segments) {
-  return segments.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0);
-}
+import { exportRuns } from './timeline.js';
+
+const f3 = (v) => Number(v).toFixed(3);
 
 export function buildAss(spec) {
   const cap = spec.style.caption;
   const hk = spec.style.hook;
-  const total = cutDuration(spec.segments);
+  const total = spec.duration;
   const lines = [
     '[Script Info]',
     'ScriptType: v4.00+',
@@ -94,32 +93,78 @@ export function buildAss(spec) {
 // 'info' so ffmpeg prints its time= progress lines.
 const BASE_ARGS = ['-hide_banner', '-loglevel', 'info', '-nostdin', '-y'];
 
-export function ffmpegArgs(spec, inPath, assPath, outPath, fontsDir) {
-  const keep = spec.segments.map(([s, e]) => `between(t\\,${s.toFixed(3)}\\,${e.toFixed(3)})`).join('+');
-  const vf = [
-    'fps=30',
-    `select='${keep}'`,
-    'setpts=N/FRAME_RATE/TB',
-    `scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=decrease`,
-    `pad=${OUT_W}:${OUT_H}:(ow-iw)/2:(oh-ih)/2`,
-    'setsar=1',
-    fontsDir ? `ass=${assPath}:fontsdir=${fontsDir}` : `ass=${assPath}`,
-    'format=yuv420p',
-  ].join(',');
-  const af = [
-    `aselect='${keep}'`,
-    'asetpts=N/SR/TB',
-    'highpass=f=80',
-    ...(spec.audio?.denoise === false ? [] : ['afftdn=nf=-30']),
-    ...(spec.audio?.loudnorm === false ? [] : ['loudnorm=I=-16:TP=-1.5:LRA=11']),
-    'aresample=48000',
-    // Explicit layout, or the AAC encoder can't negotiate one for mono / unusual inputs.
-    'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo',
-  ].join(',');
+/**
+ * ffmpeg command for the finished video.
+ * spec.clips:  [{ mediaId, in, out, volume, hasAudio }] in timeline order
+ * spec.sounds: [{ mediaId, start, in, out, volume }]
+ * pathOf(mediaId) gives each file's path inside ffmpeg's file system.
+ */
+export function exportArgs(spec, pathOf, assPath, outPath, fontsDir) {
+  const inputs = [];
+  const graph = [];
+  const addInput = (mediaId) => { inputs.push('-i', pathOf(mediaId)); return inputs.length / 2 - 1; };
+  const STEREO = 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo';
+
+  // Video track: each run of clips from one file is read in a single pass.
+  const runs = exportRuns(spec.clips);
+  runs.forEach((run, r) => {
+    const i = addInput(run.mediaId);
+    const between = (c) => `between(t\\,${f3(c.in)}\\,${f3(c.out)})`;
+    const keep = run.clips.map(between).join('+');
+    graph.push(
+      `[${i}:v]fps=30,select='${keep}',setpts=N/FRAME_RATE/TB,` +
+      `scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=decrease,pad=${OUT_W}:${OUT_H}:(ow-iw)/2:(oh-ih)/2,setsar=1[v${r}]`
+    );
+    const len = run.clips.reduce((n, c) => n + (c.out - c.in), 0);
+    if (run.hasAudio) {
+      const vols = run.clips.map((c) => c.volume ?? 1);
+      const volume = vols.every((v) => v === 1) ? ''
+        : `,volume=eval=frame:volume='${run.clips.map((c, k) => `${between(c)}*${vols[k]}`).join('+')}'`;
+      graph.push(`[${i}:a]${STEREO}${volume},aselect='${keep}',asetpts=N/SR/TB[a${r}]`);
+    } else {
+      graph.push(`anullsrc=r=48000:cl=stereo,atrim=0:${f3(len)}[a${r}]`);
+    }
+  });
+  const pairs = runs.map((_, r) => `[v${r}][a${r}]`).join('');
+  graph.push(runs.length > 1 ? `${pairs}concat=n=${runs.length}:v=1:a=1[vc][ac]` : '[v0]null[vc];[a0]anull[ac]');
+
+  // Captions and hook, then the clean-up of the voice track.
+  graph.push(`[vc]${fontsDir ? `ass=${assPath}:fontsdir=${fontsDir}` : `ass=${assPath}`},format=yuv420p[vout]`);
+  graph.push(
+    '[ac]' + [
+      'highpass=f=80',
+      ...(spec.audio?.denoise === false ? [] : ['afftdn=nf=-30']),
+      ...(spec.audio?.loudnorm === false ? [] : ['loudnorm=I=-16:TP=-1.5:LRA=11']),
+      'aresample=48000',
+      STEREO,
+    ].join(',') + '[voice]'
+  );
+
+  // Sound track: each sound trimmed, turned up/down and delayed to its place, then mixed in.
+  const sounds = (spec.sounds || []).filter((s) => s.out - s.in > 0.05 && s.start < spec.duration);
+  sounds.forEach((s, k) => {
+    const i = addInput(s.mediaId);
+    const ms = Math.round(s.start * 1000);
+    graph.push(
+      `[${i}:a]atrim=start=${f3(s.in)}:end=${f3(s.out)},asetpts=PTS-STARTPTS,${STEREO},` +
+      `volume=${s.volume ?? 1},adelay=delays=${ms}:all=1[s${k}]`
+    );
+  });
+  if (sounds.length) {
+    graph.push(
+      `[voice]${sounds.map((_, k) => `[s${k}]`).join('')}amix=inputs=${sounds.length + 1}:duration=first:normalize=0:dropout_transition=0,` +
+      `alimiter=limit=0.97,${STEREO}[aout]`
+    );
+  } else {
+    graph.push('[voice]anull[aout]');
+  }
+
   return [
     ...BASE_ARGS,
-    '-i', inPath,
-    '-vf', vf, '-af', af,
+    ...inputs,
+    '-filter_complex', graph.join(';'),
+    '-map', '[vout]', '-map', '[aout]',
+    '-t', f3(spec.duration),
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
     '-c:a', 'aac', '-b:a', '160k',
     '-movflags', '+faststart',
@@ -147,10 +192,8 @@ export function audioArgs(inPath, outPath) {
 
 /** Basic checks so a bad spec fails with a clear message instead of an ffmpeg error. */
 export function validateSpec(spec) {
-  if (!spec || !Array.isArray(spec.segments) || !spec.segments.length) throw new Error('spec.segments must be a non-empty array of [start, end]');
-  for (const s of spec.segments) {
-    if (!Array.isArray(s) || s.length !== 2 || !(s[1] > s[0])) throw new Error(`bad segment ${JSON.stringify(s)}`);
-  }
+  if (!spec || !Array.isArray(spec.clips) || !spec.clips.length) throw new Error('Add a video clip to the timeline first.');
+  for (const c of spec.clips) if (!(c.out > c.in)) throw new Error('A clip has no length.');
   if (!spec.style?.caption || !spec.style?.hook) throw new Error('spec.style.caption and spec.style.hook are required');
   return spec;
 }

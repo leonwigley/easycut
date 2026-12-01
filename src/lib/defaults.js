@@ -13,12 +13,15 @@ export const defaultStyle = () => ({
 export const defaultPauses = () => ({ thresholdDb: -35, minSilence: 0.5, pad: 0.15, merge: 0.35, minSpeech: 0.3 });
 
 export const defaultData = () => ({
-  segments: null,      // [[start, end], ...] in source seconds; null = not analysed yet
-  captions: [],        // [{ start, end, text }] in output seconds (after cuts)
-  captionsFor: null,   // segments the captions were made for, to warn when cuts change
+  media: [],           // [{ id, name, kind: 'video' | 'audio', duration, hasAudio, hasPreview, width, height }]
+  clips: [],           // video track: [{ id, mediaId, in, out, volume }] (see timeline.js)
+  sounds: [],          // sound track: [{ id, mediaId, start, in, out, volume }]
+  captions: [],        // [{ start, end, text }] in timeline seconds
+  captionsFor: null,   // clipsSignature() the captions were made for, to warn when cuts change
   hook: { text: '', end: 3 },
   style: defaultStyle(),
   pauses: defaultPauses(),
+  autoCut: true,       // cut pauses when a video is added
   audio: { denoise: true, loudnorm: true },
   whisperModel: WHISPER_MODELS[0].id,
 });
